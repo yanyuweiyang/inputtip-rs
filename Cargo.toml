@@ -1,0 +1,25 @@
+[package]
+name = "inputtip-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Windows 输入法插入点提示与文本指针"
+
+[dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security",
+    "Win32_System_Registry", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_SystemServices",
+    "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input",
+    "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Magnification", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls",
+] }
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+] }
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_StationsAndDesktops"] }
