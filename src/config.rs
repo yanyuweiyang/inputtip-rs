@@ -28,10 +28,38 @@ const APPROVED_KEY: *const u16 =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run");
 const VALUE_NAME: *const u16 = w!("InputTipRust");
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum PunctuationDisplay {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl PunctuationDisplay {
+    fn parse(raw: &str, fallback: Self) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "1" | "true" | "yes" | "on" => Self::On,
+            "0" | "false" | "no" | "off" => Self::Off,
+            _ => fallback,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub enable_pointer: bool,
     pub enable_badge: bool,
+    pub punctuation: PunctuationDisplay,
     pub all_cursors: bool,
     pub remote_pulse: bool,
     pub auto_en: Vec<String>,
@@ -45,6 +73,7 @@ impl Default for Config {
         Self {
             enable_pointer: true,
             enable_badge: true,
+            punctuation: PunctuationDisplay::Auto,
             all_cursors: true,
             remote_pulse: true,
             auto_en: Vec::new(),
@@ -106,6 +135,9 @@ impl Config {
             match (section.as_str(), key.as_str()) {
                 ("general", "pointer") => cfg.enable_pointer = parse_bool(value, cfg.enable_pointer),
                 ("general", "badge") => cfg.enable_badge = parse_bool(value, cfg.enable_badge),
+                ("general", "punctuation") => {
+                    cfg.punctuation = PunctuationDisplay::parse(value, cfg.punctuation)
+                }
                 ("general", "all_cursors") => {
                     cfg.all_cursors = parse_bool(value, cfg.all_cursors)
                 }
@@ -151,6 +183,8 @@ impl Config {
              pointer = {}\n\
              # 是否在输入框左上角显示提示牌\n\
              badge = {}\n\
+             # 是否在提示牌上显示全/半角标点（auto=按输入法自动适配，on=始终显示，off=隐藏）\n\
+             punctuation = {}\n\
              # 是否接管全部 11 种系统光标（关闭时仅接管箭头/文本/手形/后台工作）\n\
              all_cursors = {}\n\
              # 是否启用远程桌面静止变色脉冲（OCR_UP 共享槽）\n\
@@ -167,6 +201,7 @@ impl Config {
              {no_pulse_line}\n",
             fmt_bool(self.enable_pointer),
             fmt_bool(self.enable_badge),
+            self.punctuation.as_str(),
             fmt_bool(self.all_cursors),
             fmt_bool(self.remote_pulse),
         )
@@ -397,6 +432,7 @@ mod tests {
         let input = Config {
             enable_pointer: true,
             enable_badge: false,
+            punctuation: PunctuationDisplay::Off,
             all_cursors: false,
             remote_pulse: true,
             auto_en: vec!["powershell.exe".into(), "code.exe".into()],
@@ -420,6 +456,7 @@ mod tests {
         let cfg = Config::parse(text);
         assert!(!cfg.enable_pointer);
         assert!(cfg.enable_badge);
+        assert_eq!(cfg.punctuation, PunctuationDisplay::Auto);
         assert!(cfg.all_cursors);
         assert!(cfg.remote_pulse);
         assert_eq!(cfg.auto_en, vec!["cmd.exe", "pwsh.exe"]);

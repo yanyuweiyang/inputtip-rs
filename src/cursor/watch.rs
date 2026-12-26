@@ -42,6 +42,10 @@ const WATCH_MS: u32 = 160;
 const RETRY_MS: u32 = 25;
 const PULSE_MS: u32 = 70;
 const RETRY_WINDOW: Duration = Duration::from_millis(600);
+const REVERT_WINDOW: Duration = Duration::from_millis(350);
+const REVERT_LIMIT: u8 = 2;
+const COLORED_YIELD_COOLDOWN: Duration = Duration::from_millis(1000);
+const MAX_YIELDED_PRIVATE: usize = 32;
 
 static NOTIFY: AtomicUsize = AtomicUsize::new(0);
 static CURSOR_QUEUED: AtomicBool = AtomicBool::new(false);
@@ -231,6 +235,124 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
+#[derive(Clone, Copy)]
+struct YieldedPrivate {
+    hwnd: usize,
+    handle: usize, // 0 matches any private handle of this role on hwnd.
+    role: usize,
+    until: Option<Instant>, // None yields until the system cursor scheme changes.
+}
+
+#[derive(Clone, Copy)]
+struct LastPrivateOverride {
+    hwnd: usize,
+    handle: usize,
+    role: usize,
+    at: Instant,
+    reverts: u8,
+}
+
+/// Detects clients (such as WPS's legacy canvas) that immediately re-assert a private
+/// HCURSOR after `present_private`, and yields to prevent native/InputTip strobing.
+#[derive(Default)]
+struct PrivateGuard {
+    last: Option<LastPrivateOverride>,
+    yielded: Vec<YieldedPrivate>,
+}
+
+impl PrivateGuard {
+    fn prune_expired(&mut self, now: Instant) {
+        self.yielded.retain(|e| e.until.is_none_or(|end| now < end));
+    }
+
+    fn is_yielded(&mut self, hwnd: usize, handle: usize, role: usize, now: Instant) -> bool {
+        if hwnd == 0 || handle == 0 {
+            return false;
+        }
+        self.prune_expired(now);
+        self.yielded
+            .iter()
+            .any(|e| e.hwnd == hwnd && e.role == role && (e.handle == 0 || e.handle == handle))
+    }
+
+    fn allow_override(
+        &mut self,
+        hwnd: usize,
+        handle: usize,
+        role: usize,
+        native: bool,
+        now: Instant,
+    ) -> bool {
+        if hwnd == 0 || handle == 0 {
+            return true;
+        }
+        if self.is_yielded(hwnd, handle, role, now) {
+            return false;
+        }
+        if let Some(prev) = self.last
+            && prev.hwnd == hwnd
+            && prev.role == role
+            && now.saturating_duration_since(prev.at) <= REVERT_WINDOW
+        {
+            let next_reverts = prev.reverts.saturating_add(1);
+            if next_reverts >= REVERT_LIMIT {
+                let yielded_handle = if prev.handle == handle { handle } else { 0 };
+                let until = (!native).then_some(now + COLORED_YIELD_COOLDOWN);
+                self.yielded.retain(|e| {
+                    !(e.hwnd == hwnd
+                        && e.role == role
+                        && (yielded_handle == 0 || e.handle == yielded_handle))
+                });
+                if self.yielded.len() >= MAX_YIELDED_PRIVATE {
+                    self.yielded.remove(0);
+                }
+                self.yielded.push(YieldedPrivate {
+                    hwnd,
+                    handle: yielded_handle,
+                    role,
+                    until,
+                });
+                self.last = None;
+                return false;
+            }
+        }
+        true
+    }
+
+    fn record_override(&mut self, hwnd: usize, handle: usize, role: usize, now: Instant) {
+        if hwnd == 0 || handle == 0 {
+            return;
+        }
+        let reverts = match self.last {
+            Some(prev)
+                if prev.hwnd == hwnd
+                    && prev.role == role
+                    && now.saturating_duration_since(prev.at) <= REVERT_WINDOW =>
+            {
+                prev.reverts.saturating_add(1)
+            }
+            _ => 0,
+        };
+        self.last = Some(LastPrivateOverride {
+            hwnd,
+            handle,
+            role,
+            at: now,
+            reverts,
+        });
+    }
+
+    fn on_mode_change(&mut self) {
+        self.last = None;
+        self.yielded.retain(|e| e.until.is_none());
+    }
+
+    fn clear(&mut self) {
+        self.last = None;
+        self.yielded.clear();
+    }
+}
+
 struct Watcher {
     hwnd: HWND,
     pulse_hwnd: HWND,
@@ -243,6 +365,7 @@ struct Watcher {
     retry_until: Option<Instant>,
     pending_pulse: Option<(usize, Instant)>,
     inspected: Option<(usize, Option<usize>, Option<usize>)>,
+    private_guard: PrivateGuard,
 }
 
 impl Watcher {
@@ -337,6 +460,7 @@ impl Watcher {
                 retry_until: None,
                 pending_pulse: None,
                 inspected: None,
+                private_guard: PrivateGuard::default(),
             })
         }
     }
@@ -531,7 +655,7 @@ impl Watcher {
                 }
                 return true;
             }
-            let (role, color) = self.classify(scheme, info.hCursor);
+            let (role, mut color) = self.classify(scheme, info.hCursor);
             let Some(mut role_idx) = role else {
                 return true;
             };
@@ -539,7 +663,16 @@ impl Watcher {
             if color == Some(index) && scheme.system_base <= 32 {
                 return true;
             }
+            let now = Instant::now();
             if mode_changed {
+                self.private_guard.on_mode_change();
+                let hwnd = WindowFromPoint(info.ptScreenPos) as usize;
+                if self
+                    .private_guard
+                    .is_yielded(hwnd, info.hCursor as usize, role_idx, now)
+                {
+                    return true;
+                }
                 // Let cooperative clients refresh their private copy before overriding it.
                 crate::hover::refresh(|h| scheme.manages(h));
                 if GetCursorInfo(&mut info) == 0
@@ -557,11 +690,23 @@ impl Watcher {
                     return true;
                 }
                 role_idx = resolved;
+                color = next_color;
+            }
+            let hwnd = WindowFromPoint(info.ptScreenPos) as usize;
+            let handle = info.hCursor as usize;
+            let now = Instant::now();
+            if !self
+                .private_guard
+                .allow_override(hwnd, handle, role_idx, color.is_none(), now)
+            {
+                return true;
             }
             let display = LoadCursorW(null_mut(), scheme.roles[role_idx].id as usize as *const u16);
             let presented = crate::hover::present_private(info.hCursor, display);
             if presented {
                 self.pending_pulse = None;
+                self.private_guard
+                    .record_override(hwnd, handle, role_idx, now);
             }
             presented
         }
@@ -696,6 +841,7 @@ pub(super) fn run(all_cursors: bool, initial_pulse: bool) -> bool {
                                 }
                                 if byte == 4 {
                                     watcher.stop_timers();
+                                    watcher.private_guard.clear();
                                 }
                                 if !state.command(
                                     byte,
@@ -745,4 +891,65 @@ pub(super) fn run(all_cursors: bool, initial_pulse: bool) -> bool {
     watcher.stop_timers();
     state.finish(|s, m| watcher.refresh(s, m));
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_guard_yields_fighting_native_cursor_without_blocking_cooperative_clients() {
+        let mut guard = PrivateGuard::default();
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+
+        // Initial override + one revert (e.g. a single synthetic WM_SETCURSOR) are allowed.
+        assert!(guard.allow_override(0x100, 0xA, 0, true, at(0)));
+        guard.record_override(0x100, 0xA, 0, at(0));
+        assert!(guard.allow_override(0x100, 0xA, 0, true, at(20)));
+        guard.record_override(0x100, 0xA, 0, at(20));
+
+        // Second rapid revert within REVERT_WINDOW triggers permanent yield for this native handle.
+        assert!(!guard.allow_override(0x100, 0xA, 0, true, at(35)));
+        assert!(guard.is_yielded(0x100, 0xA, 0, at(500)));
+
+        // Unrelated handles or roles on the same window are unaffected.
+        assert!(guard.allow_override(0x100, 0xB, 0, true, at(40)));
+        assert!(guard.allow_override(0x100, 0xA, 1, true, at(40)));
+
+        // Mode changes keep native yields intact so WPS does not flash on IME switches.
+        guard.on_mode_change();
+        assert!(guard.is_yielded(0x100, 0xA, 0, at(600)));
+
+        // Scheme changes clear all yields.
+        guard.clear();
+        assert!(!guard.is_yielded(0x100, 0xA, 0, at(600)));
+    }
+
+    #[test]
+    fn private_guard_wildcards_recreated_handles_and_expires_colored_cooldown() {
+        let mut guard = PrivateGuard::default();
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+
+        // Recreated private handles on the same (hwnd, role) within REVERT_WINDOW yield via wildcard.
+        assert!(guard.allow_override(0x200, 0x1, 0, false, at(0)));
+        guard.record_override(0x200, 0x1, 0, at(0));
+        assert!(guard.allow_override(0x200, 0x2, 0, false, at(30)));
+        guard.record_override(0x200, 0x2, 0, at(30));
+        assert!(!guard.allow_override(0x200, 0x3, 0, false, at(60)));
+        assert!(guard.is_yielded(0x200, 0x99, 0, at(100)));
+
+        // Stale colored copies recover after COLORED_YIELD_COOLDOWN or on mode change.
+        assert!(!guard.is_yielded(0x200, 0x99, 0, at(1200)));
+
+        // Rapid IME mode switches on a cooperative app do not trip the revert counter.
+        assert!(guard.allow_override(0x300, 0xC, 0, false, at(2000)));
+        guard.record_override(0x300, 0xC, 0, at(2000));
+        guard.on_mode_change();
+        assert!(guard.allow_override(0x300, 0xC, 0, false, at(2040)));
+        guard.record_override(0x300, 0xC, 0, at(2040));
+        guard.on_mode_change();
+        assert!(guard.allow_override(0x300, 0xC, 0, false, at(2080)));
+    }
 }

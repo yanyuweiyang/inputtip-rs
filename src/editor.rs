@@ -246,7 +246,7 @@ fn is_editor(el: &IUIAutomationElement, kind: UIA_CONTROLTYPE_ID) -> bool {
         if !el.CurrentIsEnabled().is_ok_and(|v| v.as_bool()) {
             return false;
         }
-        if kind == UIA_EditControlTypeId {
+        if [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId].contains(&kind) {
             if !el.CurrentIsKeyboardFocusable().is_ok_and(|v| v.as_bool()) {
                 return false;
             }
@@ -255,6 +255,7 @@ fn is_editor(el: &IUIAutomationElement, kind: UIA_CONTROLTYPE_ID) -> bool {
         }
         if ![
             UIA_EditControlTypeId,
+            UIA_ComboBoxControlTypeId,
             UIA_DocumentControlTypeId,
             UIA_CustomControlTypeId,
             UIA_PaneControlTypeId,
@@ -288,8 +289,13 @@ fn is_editor(el: &IUIAutomationElement, kind: UIA_CONTROLTYPE_ID) -> bool {
         {
             return true;
         }
-        // A browser document can expose TextPattern even when all of its text is read-only.
-        if [UIA_DocumentControlTypeId, UIA_EditControlTypeId].contains(&kind)
+        // A browser document or editable combobox can expose TextPattern even when read-only.
+        if [
+            UIA_DocumentControlTypeId,
+            UIA_EditControlTypeId,
+            UIA_ComboBoxControlTypeId,
+        ]
+        .contains(&kind)
             && let Ok(attr) = el
                 .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
                 .and_then(|v| v.DocumentRange())
@@ -309,7 +315,7 @@ fn automation_editor(api: &IUIAutomation, focus: Focus) -> Option<Field> {
         let walker = api.RawViewWalker().ok()?;
         let mut owner: HWND = null_mut();
         let mut editor = None;
-        for _ in 0..20 {
+        for _ in 0..64 {
             if let Ok(hwnd) = el.CurrentNativeWindowHandle()
                 && !hwnd.0.is_null()
             {
@@ -351,6 +357,7 @@ fn automation_editor(api: &IUIAutomation, focus: Focus) -> Option<Field> {
                         UIA_RadioButtonControlTypeId,
                         UIA_HyperlinkControlTypeId,
                         UIA_EditControlTypeId,
+                        UIA_ComboBoxControlTypeId,
                     ]
                     .contains(&kind)
                     {

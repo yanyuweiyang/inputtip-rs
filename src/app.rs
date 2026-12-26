@@ -4,7 +4,7 @@ use crate::{
     cursor::Pointer,
     diag,
     editor::{EditorReader, FieldCache},
-    sense::{self, Focus, Mode, Sampler},
+    sense::{self, Focus, Mode, Punctuation, Sampler},
 };
 use std::{
     io,
@@ -137,8 +137,15 @@ impl PointerFilter {
         self.settle_until = None;
     }
 
-    fn decide(&mut self, reading: sense::Reading, pointer_active: bool, now: Instant) -> Option<Mode> {
-        if reading.unreadable && pointer_active { return None; }
+    fn decide(
+        &mut self,
+        reading: sense::Reading,
+        pointer_active: bool,
+        now: Instant,
+    ) -> Option<Mode> {
+        if reading.unreadable && pointer_active {
+            return None;
+        }
         if reading.mode == Mode::Unknown {
             if !pointer_active {
                 self.unknown_since = None;
@@ -304,6 +311,7 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 struct Tray {
     data: NOTIFYICONDATAW,
     mode: Option<Mode>,
+    punctuation: Punctuation,
     icon: HICON,
 }
 impl Tray {
@@ -319,20 +327,23 @@ impl Tray {
         let mut tray = Self {
             data,
             mode: None,
+            punctuation: Punctuation::None,
             icon: null_mut(),
         };
-        tray.update(Mode::Unknown, true);
+        tray.update(Mode::Unknown, Punctuation::None, true);
         tray
     }
-    fn update(&mut self, mode: Mode, add: bool) {
-        if !add && self.mode == Some(mode) {
+    fn update(&mut self, mode: Mode, punct: Punctuation, add: bool) {
+        if !add && self.mode == Some(mode) && self.punctuation == punct {
             return;
         }
-        let state = match mode {
-            Mode::Cn => "中文",
-            Mode::En => "英文",
-            Mode::Caps => "大写",
-            Mode::Unknown => "未识别",
+        let state = match (mode, punct) {
+            (Mode::Cn, Punctuation::Full) => "中文 · 全角标点",
+            (Mode::Cn, Punctuation::Half) => "中文 · 半角标点",
+            (Mode::En, Punctuation::Full) => "英文 · 全角",
+            (Mode::En, Punctuation::Half) => "英文 · 半角标点",
+            (Mode::Caps, _) => "大写",
+            _ => "未识别",
         };
         let tip = format!("输入法提示 · {state}\n单击打开菜单");
         let mut buf = [0u16; 128];
@@ -354,12 +365,21 @@ impl Tray {
             self.icon = icon;
             // On an isolated desktop Explorer may be absent. TaskbarCreated retries registration.
             self.mode = Some(mode);
+            self.punctuation = punct;
             if ok == 0 && !add {
                 Shell_NotifyIconW(NIM_ADD, &self.data);
             }
         }
     }
-    fn menu(&self, hwnd: HWND, pointer: bool, all_cursors: bool, badge: bool, autostart: bool, allowed: (bool, bool)) -> i32 {
+    fn menu(
+        &self,
+        hwnd: HWND,
+        pointer: bool,
+        all_cursors: bool,
+        badge: bool,
+        autostart: bool,
+        allowed: (bool, bool),
+    ) -> i32 {
         unsafe {
             let popup = CreatePopupMenu();
             if popup.is_null() {
@@ -384,12 +404,7 @@ impl Tray {
                 3,
                 w!("在输入框左上角显示提示"),
             );
-            AppendMenuW(
-                popup,
-                MF_STRING | check(autostart),
-                4,
-                w!("开机自动启动"),
-            );
+            AppendMenuW(popup, MF_STRING | check(autostart), 4, w!("开机自动启动"));
             AppendMenuW(popup, MF_SEPARATOR, 0, null());
             AppendMenuW(popup, MF_STRING, 5, w!("打开配置文件"));
             AppendMenuW(popup, MF_STRING, 6, w!("重新加载配置"));
@@ -467,7 +482,14 @@ fn config_error(hwnd: HWND, err: &io::Error) {
     let msg = format!("无法读写配置文件 {}：{err}", Config::path().display());
     diag::log("config", &msg);
     let text: Vec<u16> = msg.encode_utf16().chain(Some(0)).collect();
-    unsafe { MessageBoxW(hwnd, text.as_ptr(), w!("输入法提示"), MB_OK | MB_ICONWARNING); }
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            text.as_ptr(),
+            w!("输入法提示"),
+            MB_OK | MB_ICONWARNING,
+        );
+    }
 }
 
 fn save_switch(hwnd: HWND, key: &str, value: bool) -> bool {
@@ -599,7 +621,10 @@ fn run_on(
             move |(focus, caps, auto_target): (Focus, bool, Option<Mode>)| {
                 if let Some(target) = auto_target {
                     if !sense::apply_ime_mode(focus, target) {
-                        diag::log("rule", "target changed or IME did not confirm requested mode");
+                        diag::log(
+                            "rule",
+                            "target changed or IME did not confirm requested mode",
+                        );
                     }
                 }
                 (focus, reader.read_focus(focus, caps))
@@ -612,6 +637,7 @@ fn run_on(
         let mut respect_contrast = high_contrast();
         let mut last_source = None;
         let mut state = Mode::Unknown;
+        let mut punct = Punctuation::None;
         let mut epoch = 0;
         let mut focus = Focus::capture(foreground(), epoch);
         let mut active_proc = config::process_name_of(focus.foreground as HWND);
@@ -684,6 +710,7 @@ fn run_on(
                 if switched {
                     if !target.same_windows(focus) {
                         state = Mode::Unknown;
+                        punct = Punctuation::None;
                         anchor = FieldCache::default();
                         badge.hide();
                         pointer_filter.on_window_switch(now);
@@ -702,10 +729,7 @@ fn run_on(
                                 && let Some(auto_mode) = cfg.auto_mode_for(proc_name)
                             {
                                 pending_auto = Some(auto_mode);
-                                diag::log(
-                                    "rule",
-                                    &format!("auto {proc_name} -> {auto_mode:?}"),
-                                );
+                                diag::log("rule", &format!("auto {proc_name} -> {auto_mode:?}"));
                             }
                             last_fg_pid = cur_pid;
                         }
@@ -745,7 +769,12 @@ fn run_on(
                                 last_source = Some(source);
                             }
                             state = reading.confirmed_mode();
-                            tray.update(state, false);
+                            punct = match cfg.punctuation {
+                                config::PunctuationDisplay::Auto => reading.confirmed_punctuation(),
+                                config::PunctuationDisplay::On => reading.raw_punctuation(),
+                                config::PunctuationDisplay::Off => Punctuation::None,
+                            };
+                            tray.update(state, punct, false);
                             if enable_pointer
                                 && !respect_contrast
                                 && let Some(target_mode) =
@@ -768,16 +797,25 @@ fn run_on(
                                 if msg.wParam == SPI_SETCURSORS as usize {
                                     pointer.scheme_changed();
                                 } else if msg.wParam == 0x2029 {
-                                    diag::log("settings", "pointer base size changed; resetting cursor worker");
+                                    diag::log(
+                                        "settings",
+                                        "pointer base size changed; resetting cursor worker",
+                                    );
                                     pointer.stop();
                                 }
                             }
                             WM_DISPLAYCHANGE => {
-                                diag::log("display", "display geometry/DPI changed; resetting cursor worker");
+                                diag::log(
+                                    "display",
+                                    "display geometry/DPI changed; resetting cursor worker",
+                                );
                                 pointer.stop();
                             }
                             WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
-                                diag::log("session", "session unlock/connect or power resume; resetting cursor worker");
+                                diag::log(
+                                    "session",
+                                    "session unlock/connect or power resume; resetting cursor worker",
+                                );
                                 pointer.stop();
                             }
                             _ => {}
@@ -789,7 +827,9 @@ fn run_on(
                         field_dirty = true;
                         query = true;
                     }
-                    SHELL_RESTART => tray.update(tray.mode.unwrap_or_default(), true),
+                    SHELL_RESTART => {
+                        tray.update(tray.mode.unwrap_or_default(), tray.punctuation, true)
+                    }
                     MENU_REQUEST => {
                         let autostart = config::is_autostart_enabled();
                         match tray.menu(
@@ -801,7 +841,9 @@ fn run_on(
                             (cli_pointer, cli_badge),
                         ) {
                             1 => {
-                                if !save_switch(hwnd, "pointer", !enable_pointer) { continue; }
+                                if !save_switch(hwnd, "pointer", !enable_pointer) {
+                                    continue;
+                                }
                                 enable_pointer = !enable_pointer;
                                 cfg.enable_pointer = enable_pointer;
                                 if !enable_pointer {
@@ -809,16 +851,17 @@ fn run_on(
                                 }
                             }
                             2 => {
-                                if !save_switch(hwnd, "all_cursors", !cfg.all_cursors) { continue; }
+                                if !save_switch(hwnd, "all_cursors", !cfg.all_cursors) {
+                                    continue;
+                                }
                                 cfg.all_cursors = !cfg.all_cursors;
                                 pointer.configure(cfg.all_cursors, cfg.remote_pulse);
-                                diag::log(
-                                    "config",
-                                    &format!("all_cursors={}", cfg.all_cursors),
-                                );
+                                diag::log("config", &format!("all_cursors={}", cfg.all_cursors));
                             }
                             3 => {
-                                if !save_switch(hwnd, "badge", !enable_badge) { continue; }
+                                if !save_switch(hwnd, "badge", !enable_badge) {
+                                    continue;
+                                }
                                 enable_badge = !enable_badge;
                                 cfg.enable_badge = enable_badge;
                                 anchor = FieldCache::default();
@@ -835,14 +878,20 @@ fn run_on(
                             5 => {
                                 let path = Config::path();
                                 if !path.exists() {
-                                    if let Err(err) = Config::load_or_create() { config_error(hwnd, &err); continue; }
+                                    if let Err(err) = Config::load_or_create() {
+                                        config_error(hwnd, &err);
+                                        continue;
+                                    }
                                 }
                                 open_path(&path);
                             }
                             6 => {
                                 cfg = match Config::load_or_create() {
                                     Ok(loaded) => loaded,
-                                    Err(err) => { config_error(hwnd, &err); continue; }
+                                    Err(err) => {
+                                        config_error(hwnd, &err);
+                                        continue;
+                                    }
                                 };
                                 enable_pointer = cli_pointer && cfg.enable_pointer;
                                 enable_badge = cli_badge && cfg.enable_badge;
@@ -900,15 +949,14 @@ fn run_on(
                     last_field_request = now;
                     field_dirty = false;
                 }
-                let badge_hidden_by_rule = active_proc
-                    .as_deref()
-                    .is_some_and(|p| cfg.hides_badge(p));
+                let badge_hidden_by_rule =
+                    active_proc.as_deref().is_some_and(|p| cfg.hides_badge(p));
                 if enable_badge
                     && state != Mode::Unknown
                     && !badge_hidden_by_rule
                     && let Some(rect) = anchor.get(focus, now)
                 {
-                    badge.show(state, rect, focus.input());
+                    badge.show(state, punct, rect, focus.input());
                 } else {
                     badge.hide();
                 }
@@ -928,38 +976,82 @@ mod tests {
         let mut filter = PointerFilter::default();
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        let reading = |mode, unreadable| sense::Reading { mode, unreadable };
+        let reading = |mode, unreadable| sense::Reading {
+            mode,
+            unreadable,
+            punctuation: Punctuation::None,
+            punctuation_reliable: false,
+        };
 
         // Inactive pointer passes Unknown immediately.
-        assert_eq!(filter.decide(reading(Mode::Unknown, false), false, at(0)), Some(Mode::Unknown));
+        assert_eq!(
+            filter.decide(reading(Mode::Unknown, false), false, at(0)),
+            Some(Mode::Unknown)
+        );
 
         // Window switch holds transient En during the 65 ms settle window, then applies settled mode.
         filter.on_window_switch(at(10));
         assert_eq!(filter.decide(reading(Mode::En, false), true, at(20)), None);
         assert_eq!(filter.decide(reading(Mode::En, false), true, at(74)), None);
-        assert_eq!(filter.decide(reading(Mode::Cn, false), true, at(75)), Some(Mode::Cn));
+        assert_eq!(
+            filter.decide(reading(Mode::Cn, false), true, at(75)),
+            Some(Mode::Cn)
+        );
 
         // Keyboard or IME event cancels the settle window immediately.
         filter.on_window_switch(at(100));
         assert_eq!(filter.decide(reading(Mode::En, false), true, at(110)), None);
         filter.on_input_event();
-        assert_eq!(filter.decide(reading(Mode::En, false), true, at(110)), Some(Mode::En));
+        assert_eq!(
+            filter.decide(reading(Mode::En, false), true, at(110)),
+            Some(Mode::En)
+        );
 
         // Unreadable Unknown never resets an active pointer.
-        assert_eq!(filter.decide(reading(Mode::Unknown, true), true, at(200)), None);
-        assert_eq!(filter.decide(reading(Mode::Unknown, true), true, at(900)), None);
+        assert_eq!(
+            filter.decide(reading(Mode::Unknown, true), true, at(200)),
+            None
+        );
+        assert_eq!(
+            filter.decide(reading(Mode::Unknown, true), true, at(900)),
+            None
+        );
 
         // Readable untracked Unknown resets only after 400 ms continuous unknown.
-        assert_eq!(filter.decide(reading(Mode::Unknown, false), true, at(1000)), None);
-        assert_eq!(filter.decide(reading(Mode::Unknown, false), true, at(1399)), None);
-        assert_eq!(filter.decide(reading(Mode::Unknown, false), true, at(1400)), Some(Mode::Unknown));
+        assert_eq!(
+            filter.decide(reading(Mode::Unknown, false), true, at(1000)),
+            None
+        );
+        assert_eq!(
+            filter.decide(reading(Mode::Unknown, false), true, at(1399)),
+            None
+        );
+        assert_eq!(
+            filter.decide(reading(Mode::Unknown, false), true, at(1400)),
+            Some(Mode::Unknown)
+        );
 
         // A valid reading resets the unknown grace timer.
-        assert_eq!(filter.decide(reading(Mode::Unknown, false), true, at(1500)), Some(Mode::Unknown));
-        assert_eq!(filter.decide(reading(Mode::Cn, false), true, at(1600)), Some(Mode::Cn));
-        assert_eq!(filter.decide(reading(Mode::Unknown, false), true, at(1700)), None);
-        assert_eq!(filter.decide(reading(Mode::Unknown, false), true, at(2099)), None);
-        assert_eq!(filter.decide(reading(Mode::Unknown, false), true, at(2100)), Some(Mode::Unknown));
+        assert_eq!(
+            filter.decide(reading(Mode::Unknown, false), true, at(1500)),
+            Some(Mode::Unknown)
+        );
+        assert_eq!(
+            filter.decide(reading(Mode::Cn, false), true, at(1600)),
+            Some(Mode::Cn)
+        );
+        assert_eq!(
+            filter.decide(reading(Mode::Unknown, false), true, at(1700)),
+            None
+        );
+        assert_eq!(
+            filter.decide(reading(Mode::Unknown, false), true, at(2099)),
+            None
+        );
+        assert_eq!(
+            filter.decide(reading(Mode::Unknown, false), true, at(2100)),
+            Some(Mode::Unknown)
+        );
     }
 
     #[test]

@@ -7,12 +7,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use windows_sys::Win32::{
-    Foundation::HWND,
-    UI::{
-        Input::{Ime::ImmGetDefaultIMEWnd, KeyboardAndMouse::GetKeyboardLayout},
-        WindowsAndMessaging::*,
+use windows_sys::{
+    Win32::{
+        Foundation::HWND,
+        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
+        UI::{
+            Input::{Ime::ImmGetDefaultIMEWnd, KeyboardAndMouse::GetKeyboardLayout},
+            WindowsAndMessaging::*,
+        },
     },
+    core::w,
 };
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -22,6 +26,14 @@ pub enum Mode {
     Cn,
     En,
     Caps,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum Punctuation {
+    #[default]
+    None,
+    Full,
+    Half,
 }
 
 impl Mode {
@@ -155,11 +167,33 @@ struct ClosedObservation {
 pub struct Reading {
     pub mode: Mode,
     pub unreadable: bool,
+    pub punctuation: Punctuation,
+    pub punctuation_reliable: bool,
 }
 
 impl Reading {
     pub fn confirmed_mode(self) -> Mode {
-        if self.unreadable { Mode::Unknown } else { self.mode }
+        if self.unreadable {
+            Mode::Unknown
+        } else {
+            self.mode
+        }
+    }
+
+    pub fn confirmed_punctuation(self) -> Punctuation {
+        if self.unreadable || !self.punctuation_reliable {
+            Punctuation::None
+        } else {
+            self.punctuation
+        }
+    }
+
+    pub fn raw_punctuation(self) -> Punctuation {
+        if self.unreadable {
+            Punctuation::None
+        } else {
+            self.punctuation
+        }
     }
 
     pub fn source(self) -> &'static str {
@@ -171,15 +205,75 @@ impl Reading {
     }
 }
 
+struct TipCache {
+    lang_id: u16,
+    clsid: Option<String>,
+    checked_at: Instant,
+}
+
 #[derive(Default)]
 pub struct ModeReader {
     closed: Vec<ClosedObservation>,
     pid_modes: Vec<(u32, Mode)>,
+    tip_cache: Option<TipCache>,
 }
 
 const MAX_CACHE_ENTRIES: usize = 32;
+const TIP_CACHE_TTL: Duration = Duration::from_millis(250);
+// WeType (微信输入法) stores cn/en punctuation internally in wetype_server without syncing
+// IME_CMODE_SYMBOL (0x0400) to Windows' IMC_GETCONVERSIONMODE or TSF Language Bar.
+const WETYPE_CLSID: &str = "{86598fb9-66a2-463e-b9c2-aeb906d477ad}";
+
+pub fn supports_punctuation_flags(tip_clsid: Option<&str>) -> bool {
+    !tip_clsid.is_some_and(|id| id.trim().eq_ignore_ascii_case(WETYPE_CLSID))
+}
+
+fn query_active_tip_clsid(lang_id: u16) -> Option<String> {
+    let subkey: Vec<u16> = format!(
+        "Software\\Microsoft\\CTF\\Assemblies\\0x{:08X}\\{{34745C63-B2F0-4784-8B67-5E12C8701A31}}\0",
+        lang_id
+    )
+    .encode_utf16()
+    .collect();
+    let mut buf = [0u16; 64];
+    let mut bytes = (buf.len() * size_of::<u16>()) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            w!("Default"),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 || bytes < 2 {
+        return None;
+    }
+    let len = (bytes as usize / size_of::<u16>()).min(buf.len());
+    let text = String::from_utf16_lossy(&buf[..len])
+        .trim_end_matches('\0')
+        .trim()
+        .to_ascii_lowercase();
+    (!text.is_empty()).then_some(text)
+}
 
 impl ModeReader {
+    fn active_tip_clsid(&mut self, lang_id: u16, now: Instant) -> Option<&str> {
+        let stale = self.tip_cache.as_ref().is_none_or(|c| {
+            c.lang_id != lang_id || now.saturating_duration_since(c.checked_at) >= TIP_CACHE_TTL
+        });
+        if stale {
+            self.tip_cache = Some(TipCache {
+                lang_id,
+                clsid: query_active_tip_clsid(lang_id),
+                checked_at: now,
+            });
+        }
+        self.tip_cache.as_ref().and_then(|c| c.clsid.as_deref())
+    }
+
     fn remember_pid(&mut self, pid: u32, mode: Mode) {
         if pid == 0 || !matches!(mode, Mode::Cn | Mode::En) {
             return;
@@ -265,6 +359,8 @@ impl ModeReader {
             return Reading {
                 mode: Mode::Unknown,
                 unreadable: true,
+                punctuation: Punctuation::None,
+                punctuation_reliable: false,
             };
         }
         unsafe {
@@ -346,11 +442,26 @@ impl ModeReader {
                 return Reading {
                     mode: remembered,
                     unreadable: true,
+                    punctuation: Punctuation::None,
+                    punctuation_reliable: false,
                 };
             }
+            let punctuation = if unreadable {
+                Punctuation::None
+            } else {
+                punctuation_mode(caps, language, mode, opened, conversion)
+            };
+            let punctuation_reliable = !unreadable
+                && punctuation != Punctuation::None
+                && (language != 0x04
+                    || supports_punctuation_flags(
+                        self.active_tip_clsid((layout & 0xffff) as u16, Instant::now()),
+                    ));
             Reading {
                 mode: if caps { Mode::Caps } else { mode },
                 unreadable,
+                punctuation,
+                punctuation_reliable,
             }
         }
     }
@@ -370,8 +481,7 @@ fn is_unreadable(
 ) -> bool {
     !caps
         && (language == 0
-            || (language == 0x04
-                && (!ime_present || (opened.is_none() && conversion.is_none()))))
+            || (language == 0x04 && (!ime_present || (opened.is_none() && conversion.is_none()))))
 }
 
 fn conversion_for(flags: usize, target: Mode) -> usize {
@@ -384,12 +494,20 @@ pub fn apply_ime_mode(focus: Focus, target: Mode) -> bool {
     }
     unsafe {
         let current = || focus.same_windows(Focus::capture(GetForegroundWindow(), focus.epoch));
-        if !current() { return false; }
+        if !current() {
+            return false;
+        }
         let thread = GetWindowThreadProcessId(focus.input(), null_mut());
-        if thread == 0 || (GetKeyboardLayout(thread) as usize & 0x3ff) != 0x04 { return false; }
+        if thread == 0 || (GetKeyboardLayout(thread) as usize & 0x3ff) != 0x04 {
+            return false;
+        }
         let mut ime = ImmGetDefaultIMEWnd(focus.input());
-        if ime.is_null() { ime = ImmGetDefaultIMEWnd(focus.foreground as HWND); }
-        if ime.is_null() { return false; }
+        if ime.is_null() {
+            ime = ImmGetDefaultIMEWnd(focus.foreground as HWND);
+        }
+        if ime.is_null() {
+            return false;
+        }
         let set = |command, value| current() && ime_command(ime, command, value).is_some();
         let open = usize::from(target == Mode::Cn);
         // Open before accessing conversion flags; close after updating them.
@@ -398,9 +516,13 @@ pub fn apply_ime_mode(focus: Focus, target: Mode) -> bool {
         }
         if let Some(flags) = ime_value(ime, 1) {
             let desired = conversion_for(flags, target);
-            if flags != desired && !set(2, desired as isize) { return false; }
+            if flags != desired && !set(2, desired as isize) {
+                return false;
+            }
         }
-        if open == 0 && ime_value(ime, 5).is_some_and(|v| v != 0) && !set(6, 0) { return false; }
+        if open == 0 && ime_value(ime, 5).is_some_and(|v| v != 0) && !set(6, 0) {
+            return false;
+        }
         let opened = ime_value(ime, 5);
         let conversion = ime_value(ime, 1);
         current() && chinese_mode(opened, conversion) == target
@@ -439,6 +561,43 @@ fn chinese_mode(opened: Option<usize>, conversion: Option<usize>) -> Mode {
     }
 }
 
+pub fn punctuation_mode(
+    caps: bool,
+    language: usize,
+    mode: Mode,
+    opened: Option<usize>,
+    conversion: Option<usize>,
+) -> Punctuation {
+    const IME_CMODE_FULLSHAPE: usize = 0x0008;
+    const IME_CMODE_SYMBOL: usize = 0x0400;
+    if caps || mode == Mode::Unknown {
+        return Punctuation::None;
+    }
+    if language != 0x04 {
+        return (mode == Mode::En)
+            .then_some(Punctuation::Half)
+            .unwrap_or_default();
+    }
+    match mode {
+        Mode::Cn => match conversion {
+            Some(flags) if flags & (IME_CMODE_SYMBOL | IME_CMODE_FULLSHAPE) != 0 => {
+                Punctuation::Full
+            }
+            Some(_) => Punctuation::Half,
+            None => Punctuation::None,
+        },
+        Mode::En => {
+            if opened != Some(0) && conversion.is_some_and(|flags| flags & IME_CMODE_FULLSHAPE != 0)
+            {
+                Punctuation::Full
+            } else {
+                Punctuation::Half
+            }
+        }
+        _ => Punctuation::None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,9 +605,67 @@ mod tests {
     fn conversion_preserves_other_flags_and_cached_mode_is_unconfirmed() {
         assert_eq!(conversion_for(0x408, Mode::Cn), 0x409);
         assert_eq!(conversion_for(0x409, Mode::En), 0x408);
-        let cached = Reading { mode: Mode::En, unreadable: true };
+        let cached = Reading {
+            mode: Mode::En,
+            unreadable: true,
+            punctuation: Punctuation::Full,
+            punctuation_reliable: true,
+        };
         assert_eq!(cached.confirmed_mode(), Mode::Unknown);
+        assert_eq!(cached.confirmed_punctuation(), Punctuation::None);
+        assert_eq!(cached.raw_punctuation(), Punctuation::None);
+        let wetype = Reading {
+            mode: Mode::Cn,
+            unreadable: false,
+            punctuation: Punctuation::Half,
+            punctuation_reliable: false,
+        };
+        assert_eq!(wetype.confirmed_punctuation(), Punctuation::None);
+        assert_eq!(wetype.raw_punctuation(), Punctuation::Half);
+        assert!(!supports_punctuation_flags(Some(
+            "{86598FB9-66A2-463E-B9C2-AEB906D477AD}"
+        )));
+        assert!(supports_punctuation_flags(Some(
+            "{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}"
+        )));
+        assert!(supports_punctuation_flags(None));
         assert_eq!(cached.source(), "remembered");
+    }
+
+    #[test]
+    fn punctuation_modes_cover_ime_flags_layouts_and_overrides() {
+        assert_eq!(
+            punctuation_mode(false, 0x04, Mode::Cn, Some(1), Some(0x401)),
+            Punctuation::Full
+        );
+        assert_eq!(
+            punctuation_mode(false, 0x04, Mode::Cn, Some(1), Some(0x009)),
+            Punctuation::Full
+        );
+        assert_eq!(
+            punctuation_mode(false, 0x04, Mode::Cn, Some(1), Some(0x001)),
+            Punctuation::Half
+        );
+        assert_eq!(
+            punctuation_mode(false, 0x04, Mode::En, Some(0), Some(0x009)),
+            Punctuation::Half
+        );
+        assert_eq!(
+            punctuation_mode(false, 0x04, Mode::En, Some(1), Some(0x008)),
+            Punctuation::Full
+        );
+        assert_eq!(
+            punctuation_mode(false, 0x09, Mode::En, None, None),
+            Punctuation::Half
+        );
+        assert_eq!(
+            punctuation_mode(true, 0x04, Mode::Cn, Some(1), Some(0x401)),
+            Punctuation::None
+        );
+        assert_eq!(
+            punctuation_mode(false, 0x04, Mode::Unknown, None, None),
+            Punctuation::None
+        );
     }
 
     #[test]
@@ -549,7 +766,9 @@ mod tests {
             reader.read_status(null_mut(), false),
             Reading {
                 mode: Mode::Unknown,
-                unreadable: true
+                unreadable: true,
+                punctuation: Punctuation::None,
+                punctuation_reliable: false,
             }
         );
         assert!(is_unreadable(false, 0, false, None, None));
@@ -632,7 +851,7 @@ mod tests {
                 let Some(crate::editor::Field::At(b)) = crate::editor::native_field(focus) else {
                     panic!("missing focused editor");
                 };
-                badge.show(mode, b, edit);
+                badge.show(mode, Punctuation::None, b, edit);
                 UpdateWindow(window);
                 assert_ne!(IsWindowVisible(window), 0);
                 assert_eq!(GetWindowLongPtrW(window, GWLP_USERDATA), tag);
